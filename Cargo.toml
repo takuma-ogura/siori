@@ -1,6 +1,6 @@
 [package]
 name = "siori"
-version = "0.1.19"
+version = "0.1.20"
 edition = "2024"
 rust-version = "1.85"
 description = "A simple Git TUI for vibe coders"
@@ -30,3 +30,7 @@ path = "test/discard_behavior.rs"
 [[test]]
 name = "bulk_operations"
 path = "test/bulk_operations.rs"
+
+[[test]]
+name = "push_feedback"
+path = "test/push_feedback.rs"

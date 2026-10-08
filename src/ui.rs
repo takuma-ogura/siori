@@ -67,6 +67,10 @@ pub fn ui(frame: &mut Frame, app: &mut App) {
     // Hints
     if config().ui.show_hints {
         render_hints(frame, app, chunks[2]);
+    } else if app.message.as_ref().is_some_and(|(_, is_error)| !*is_error) {
+        if let Some((message, false)) = &app.message {
+            render_success_message(frame, message, chunks[2]);
+        }
     }
 
     // Dialogs (overlays)
@@ -91,6 +95,10 @@ pub fn ui(frame: &mut Frame, app: &mut App) {
     // Processing overlay (highest priority)
     if app.processing.is_active() {
         render_processing_overlay(frame, app);
+    }
+
+    if app.message.as_ref().is_some_and(|(_, is_error)| *is_error) {
+        render_feedback_popup(frame, app);
     }
 }
 
@@ -467,22 +475,155 @@ fn render_hints(frame: &mut Frame, app: &App, area: Rect) {
     }
 
     let content = if let Some((msg, is_error)) = &app.message {
-        vec![
-            Line::from(spans),
-            Line::from(Span::styled(
-                msg.clone(),
-                Style::default().fg(if *is_error {
-                    colors::red()
-                } else {
-                    colors::green()
-                }),
-            )),
-        ]
+        let color = if *is_error {
+            colors::red()
+        } else {
+            colors::green()
+        };
+        let mut content = vec![Line::from(spans)];
+        content.extend(
+            feedback_lines(msg, area.width as usize)
+                .into_iter()
+                .map(|line| Line::from(Span::styled(line, Style::default().fg(color)))),
+        );
+        content
     } else {
         vec![Line::from(spans)]
     };
 
     frame.render_widget(Paragraph::new(content), area);
+}
+
+pub fn feedback_title(message: &str) -> &'static str {
+    let first_line = message.lines().next().unwrap_or("").to_ascii_lowercase();
+    if first_line.contains("push failed") || first_line.contains("push tags failed") {
+        "Push failed"
+    } else {
+        "Error"
+    }
+}
+
+pub fn feedback_lines(message: &str, width: usize) -> Vec<String> {
+    let width = width.max(1);
+    let mut lines = Vec::new();
+    let mut line = String::new();
+    let mut line_width = 0;
+
+    let sanitized = message.chars().fold(String::new(), |mut output, ch| {
+        match ch {
+            '\t' => output.push(' '),
+            '\r' => {}
+            '\n' => output.push('\n'),
+            '\u{1b}' => output.push('␛'),
+            c if c.is_control() => output.push('�'),
+            c => output.push(c),
+        }
+        output
+    });
+
+    for raw_line in sanitized.split('\n') {
+        let span = Span::raw(raw_line);
+        for grapheme in span.styled_graphemes(Style::default()) {
+            let (symbol, grapheme_width) = if grapheme.symbol.width() > width {
+                ("�", 1)
+            } else {
+                (grapheme.symbol, grapheme.symbol.width())
+            };
+            if !line.is_empty() && line_width + grapheme_width > width {
+                lines.push(line);
+                line = String::new();
+                line_width = 0;
+            }
+            line.push_str(symbol);
+            line_width += grapheme_width;
+        }
+        lines.push(line);
+        line = String::new();
+        line_width = 0;
+    }
+    lines
+}
+
+pub fn render_success_message(frame: &mut Frame, message: &str, area: Rect) {
+    let lines = feedback_lines(message, area.width as usize)
+        .into_iter()
+        .map(|line| Line::from(Span::styled(line, Style::default().fg(colors::green()))))
+        .collect::<Vec<_>>();
+    frame.render_widget(Paragraph::new(lines), area);
+}
+
+fn render_feedback_popup(frame: &mut Frame, app: &mut App) {
+    let Some((message, true)) = &app.message else {
+        return;
+    };
+    render_feedback(frame, message, &mut app.message_scroll);
+}
+
+pub fn render_feedback(frame: &mut Frame, message: &str, scroll: &mut usize) {
+    let area = centered_rect(72, 12, frame.area());
+    if area.width == 0 || area.height == 0 {
+        return;
+    }
+    frame.render_widget(Clear, area);
+
+    let lines = feedback_lines(message, area.width as usize);
+    if area.width < 4 || area.height < 4 {
+        let max_scroll = lines.len().saturating_sub(area.height as usize);
+        *scroll = (*scroll).min(max_scroll);
+        let body = lines
+            .iter()
+            .skip(*scroll)
+            .take(area.height as usize)
+            .map(|line| Line::from(line.as_str()))
+            .collect::<Vec<_>>();
+        frame.render_widget(Paragraph::new(body), area);
+        return;
+    }
+
+    let title = feedback_title(message);
+    let block = Block::default()
+        .title(format!(" {title} "))
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(colors::red()));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    if inner.height == 0 {
+        return;
+    }
+
+    let body_height = inner.height.saturating_sub(1);
+    let lines = feedback_lines(message, inner.width as usize);
+    let max_scroll = lines.len().saturating_sub(body_height as usize);
+    *scroll = (*scroll).min(max_scroll);
+    let body = lines
+        .iter()
+        .skip(*scroll)
+        .take(body_height as usize)
+        .map(|line| Line::from(line.as_str()))
+        .collect::<Vec<_>>();
+    let body_area = Rect::new(inner.x, inner.y, inner.width, body_height);
+    frame.render_widget(Paragraph::new(body), body_area);
+
+    let footer = if inner.width < 32 {
+        if max_scroll > 0 && *scroll < max_scroll {
+            "↓ More  Esc/j/k/q"
+        } else if max_scroll > 0 && *scroll > 0 {
+            "↑ More  Esc/j/k/q"
+        } else {
+            "Esc close  j/k/q"
+        }
+    } else if max_scroll > 0 && *scroll < max_scroll {
+        "↓ More  j/k scroll  Enter/Esc close  q quit"
+    } else if max_scroll > 0 && *scroll > 0 {
+        "↑ More  j/k scroll  Enter/Esc close  q quit"
+    } else {
+        "Enter/Esc close  q quit"
+    };
+    let footer_area = Rect::new(inner.x, inner.y + body_height, inner.width, 1);
+    frame.render_widget(
+        Paragraph::new(footer).style(Style::default().fg(colors::dim())),
+        footer_area,
+    );
 }
 
 fn render_remote_dialog(frame: &mut Frame, app: &App) {

@@ -20,6 +20,91 @@ pub fn remote_label(branch: &str) -> String {
     format!("[{branch}]")
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FeedbackScroll {
+    Up,
+    Down,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FeedbackInput {
+    Dismiss,
+    Scroll(FeedbackScroll),
+    Quit,
+    Ignore,
+}
+
+pub fn feedback_key_action(code: KeyCode, modifiers: KeyModifiers) -> FeedbackInput {
+    match code {
+        KeyCode::Enter | KeyCode::Esc => FeedbackInput::Dismiss,
+        KeyCode::Char('j') | KeyCode::Down => FeedbackInput::Scroll(FeedbackScroll::Down),
+        KeyCode::Char('k') | KeyCode::Up => FeedbackInput::Scroll(FeedbackScroll::Up),
+        KeyCode::Char('q') => FeedbackInput::Quit,
+        KeyCode::Char('c') if modifiers.contains(KeyModifiers::CONTROL) => FeedbackInput::Quit,
+        _ => FeedbackInput::Ignore,
+    }
+}
+
+pub fn feedback_mouse_action(kind: MouseEventKind) -> FeedbackInput {
+    match kind {
+        MouseEventKind::ScrollDown => FeedbackInput::Scroll(FeedbackScroll::Down),
+        MouseEventKind::ScrollUp => FeedbackInput::Scroll(FeedbackScroll::Up),
+        _ => FeedbackInput::Ignore,
+    }
+}
+
+pub fn feedback_scroll(current: usize, direction: FeedbackScroll, max: usize) -> usize {
+    match direction {
+        FeedbackScroll::Up => current.saturating_sub(1),
+        FeedbackScroll::Down => current.saturating_add(1).min(max),
+    }
+}
+
+pub fn format_git_error(prefix: &str, stdout: &str, stderr: &str, status: Option<i32>) -> String {
+    let stdout = stdout.trim();
+    let stderr = stderr.trim();
+    let detail = match (stderr.is_empty(), stdout.is_empty()) {
+        (true, true) => {
+            return match status {
+                Some(code) => format!("{prefix} (git exited with status {code})"),
+                None => format!("{prefix} (git exited without output)"),
+            };
+        }
+        (false, true) => stderr.to_string(),
+        (true, false) => stdout.to_string(),
+        (false, false) if stderr == stdout => stderr.to_string(),
+        (false, false) => format!("{stderr}\n{stdout}"),
+    };
+    format!("{prefix}: {detail}")
+}
+
+pub fn format_git_startup_error(prefix: &str, error: impl std::fmt::Display) -> String {
+    format!("{prefix}: could not start git: {error}")
+}
+
+pub fn processing_feedback(result: GitResult, refresh_error: Option<String>) -> (String, bool) {
+    let (message, is_error) = match result {
+        Ok(message) => (message, false),
+        Err(message) => (message, true),
+    };
+    match refresh_error {
+        Some(error) => (format!("{message}\n\nRefresh failed: {error}"), true),
+        None => (message, is_error),
+    }
+}
+
+pub fn processing_poll(
+    result: std::result::Result<GitResult, mpsc::TryRecvError>,
+) -> Option<GitResult> {
+    match result {
+        Ok(result) => Some(result),
+        Err(mpsc::TryRecvError::Empty) => None,
+        Err(mpsc::TryRecvError::Disconnected) => {
+            Some(Err(PROCESSING_DISCONNECTED_ERROR.to_string()))
+        }
+    }
+}
+
 // ============================================================================
 // Types
 // ============================================================================
@@ -35,6 +120,22 @@ pub enum Processing {
     Pulling,
     Committing,
     PushingTags,
+}
+
+pub fn update_tag_push_state(
+    commits: &mut [CommitEntry],
+    remote_tags_cache: &mut HashSet<String>,
+    succeeded: bool,
+) {
+    if !succeeded {
+        return;
+    }
+    for commit in commits {
+        for tag in &mut commit.tags {
+            tag.pushed = true;
+            remote_tags_cache.insert(tag.name.clone());
+        }
+    }
 }
 
 impl Processing {
@@ -197,6 +298,8 @@ pub struct CommitEntry {
 
 /// Result from background git operations
 pub type GitResult = std::result::Result<String, String>;
+pub const PROCESSING_DISCONNECTED_ERROR: &str =
+    "Git operation failed: background operation disconnected";
 
 /// Run a git command in the specified repository directory
 fn run_git(
@@ -220,22 +323,24 @@ fn run_git(
                 if output_text.contains("nothing to commit")
                     || output_text.contains("no changes added")
                 {
-                    return Err(format!("{}: {}", error_prefix, output_text.trim()));
+                    return Err(format_git_error(
+                        error_prefix,
+                        &stdout,
+                        &stderr,
+                        o.status.code(),
+                    ));
                 }
                 Ok(success_msg.to_string())
             } else {
-                Err(format!(
-                    "{}: {}",
+                Err(format_git_error(
                     error_prefix,
-                    if stderr.trim().is_empty() {
-                        stdout.trim()
-                    } else {
-                        stderr.trim()
-                    }
+                    &stdout,
+                    &stderr,
+                    o.status.code(),
                 ))
             }
         }
-        Err(e) => Err(format!("{}: {}", error_prefix, e)),
+        Err(e) => Err(format_git_startup_error(error_prefix, &e)),
     }
 }
 
@@ -257,6 +362,7 @@ pub struct App {
     pub branch_name: String,
     pub ahead_behind: Option<(usize, usize)>,
     pub message: Option<(String, bool)>,
+    pub message_scroll: usize,
     pub repo: Repository,
     pub repo_path: PathBuf,
     pub available_repos: Vec<PathBuf>,
@@ -338,6 +444,7 @@ impl App {
             branch_name: String::new(),
             ahead_behind: None,
             message: None,
+            message_scroll: 0,
             repo,
             worktree_target_repo: repo_path.clone(),
             repo_path,
@@ -404,22 +511,26 @@ impl App {
 
     /// Check if background operation completed and handle result
     pub fn check_processing(&mut self) -> Result<()> {
-        if let Some(rx) = &self.processing_rx {
-            if let Ok(result) = rx.try_recv() {
-                match result {
-                    Ok(msg) => self.message = Some((msg, false)),
-                    Err(msg) => self.message = Some((msg, true)),
-                }
-                // Invalidate remote tags cache if tags were pushed
-                if self.processing == Processing::PushingTags {
-                    self.remote_tags_last_fetch = None;
-                }
-                self.processing = Processing::None;
-                self.processing_rx = None;
-                self.processing_handle = None;
-                self.refresh()?;
-            }
+        let result = match self.processing_rx.as_ref() {
+            Some(rx) => match processing_poll(rx.try_recv()) {
+                Some(result) => result,
+                None => return Ok(()),
+            },
+            None => return Ok(()),
+        };
+        let pushed_tags = self.processing == Processing::PushingTags;
+        self.message_scroll = 0;
+        if pushed_tags && result.is_ok() {
+            update_tag_push_state(&mut self.commits, &mut self.remote_tags_cache, true);
+            self.remote_tags_last_fetch = Some(Instant::now());
         }
+        self.processing = Processing::None;
+        self.processing_rx = None;
+        self.processing_handle = None;
+
+        let refresh_error = self.refresh_local().err().map(|error| error.to_string());
+        let (message, is_error) = processing_feedback(result, refresh_error);
+        self.message = Some((message, is_error));
         Ok(())
     }
 
@@ -440,6 +551,13 @@ impl App {
 
     fn refresh_status(&mut self) -> Result<()> {
         self.refresh_status_internal(true)
+    }
+
+    fn refresh_local(&mut self) -> Result<()> {
+        self.refresh_status()?;
+        self.refresh_branch_info()?;
+        self.refresh_log_local()?;
+        Ok(())
     }
 
     fn refresh_status_internal(&mut self, compute_diff_stats: bool) -> Result<()> {
@@ -942,20 +1060,23 @@ impl App {
     }
 
     fn push(&mut self) -> Result<()> {
-        // Quick check for remote configuration
-        let check = std::process::Command::new("git")
-            .current_dir(&self.repo_path)
-            .args(["remote", "get-url", "origin"])
-            .output();
-
-        if check.is_err() || !check.unwrap().status.success() {
-            self.input_mode = InputMode::RemoteUrl;
-            self.remote_url.clear();
-            self.message = Some((
-                "No remote configured. Enter repository URL:".to_string(),
-                true,
-            ));
-            return Ok(());
+        // Only a missing origin opens the URL prompt. Other configuration errors
+        // belong to the push result and must remain visible to the user.
+        match self.repo.find_remote("origin") {
+            Ok(_) => {}
+            Err(error) if error.code() == git2::ErrorCode::NotFound => {
+                self.input_mode = InputMode::RemoteUrl;
+                self.remote_url.clear();
+                self.message = Some((
+                    "No remote configured. Enter repository URL:".to_string(),
+                    false,
+                ));
+                return Ok(());
+            }
+            Err(error) => {
+                self.message = Some((format!("Push failed: {error}"), true));
+                return Ok(());
+            }
         }
 
         // Check if upstream is configured
@@ -963,8 +1084,14 @@ impl App {
             .current_dir(&self.repo_path)
             .args(["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"])
             .output()
-            .map(|o| o.status.success())
-            .unwrap_or(false);
+            .map(|o| o.status.success());
+        let has_upstream = match has_upstream {
+            Ok(has_upstream) => has_upstream,
+            Err(error) => {
+                self.message = Some((format_git_startup_error("Push failed", &error), true));
+                return Ok(());
+            }
+        };
 
         let repo_path = self.repo_path.clone();
         if has_upstream {
@@ -993,33 +1120,46 @@ impl App {
         }
 
         let add_output = std::process::Command::new("git")
+            .current_dir(&self.repo_path)
             .args(["remote", "add", "origin", &url])
-            .output()
-            .context("Failed to add remote")?;
+            .output();
+
+        let add_output = match add_output {
+            Ok(output) => output,
+            Err(error) => {
+                self.message = Some((
+                    format_git_startup_error("Failed to add remote", &error),
+                    true,
+                ));
+                return Ok(());
+            }
+        };
 
         if !add_output.status.success() {
-            let err = String::from_utf8_lossy(&add_output.stderr);
-            self.message = Some((format!("Failed: {}", err.trim()), true));
-            self.remote_url.clear();
-            self.input_mode = InputMode::Normal;
+            self.message = Some((
+                format_git_error(
+                    "Failed to add remote",
+                    &String::from_utf8_lossy(&add_output.stdout),
+                    &String::from_utf8_lossy(&add_output.stderr),
+                    add_output.status.code(),
+                ),
+                true,
+            ));
             return Ok(());
         }
 
-        let push_output = std::process::Command::new("git")
-            .args(["push", "-u", "origin", &self.branch_name])
-            .output()
-            .context("Failed to push")?;
-
-        if push_output.status.success() {
-            self.message = Some(("Remote added & pushed!".to_string(), false));
-        } else {
-            let err = String::from_utf8_lossy(&push_output.stderr);
-            self.message = Some((format!("Push failed: {}", err.trim()), true));
-        }
-
+        let repo_path = self.repo_path.clone();
+        let branch = self.branch_name.clone();
         self.remote_url.clear();
         self.input_mode = InputMode::Normal;
-        self.refresh()?;
+        self.start_processing(Processing::Pushing, move || {
+            run_git(
+                &repo_path,
+                &["push", "-u", "origin", &branch],
+                "Remote added & pushed!",
+                "Remote added, push failed",
+            )
+        });
         Ok(())
     }
 
@@ -1961,7 +2101,29 @@ impl App {
             KeyCode::Char(c) => KeyCode::Char(normalize_fullwidth(c)),
             other => other,
         };
+
+        if self.message.as_ref().is_some_and(|(_, is_error)| *is_error) {
+            match feedback_key_action(code, modifiers) {
+                FeedbackInput::Dismiss => {
+                    self.message = None;
+                    self.message_scroll = 0;
+                }
+                FeedbackInput::Scroll(FeedbackScroll::Down) => {
+                    self.message_scroll =
+                        feedback_scroll(self.message_scroll, FeedbackScroll::Down, usize::MAX);
+                }
+                FeedbackInput::Scroll(FeedbackScroll::Up) => {
+                    self.message_scroll =
+                        feedback_scroll(self.message_scroll, FeedbackScroll::Up, usize::MAX);
+                }
+                FeedbackInput::Quit => self.running = false,
+                FeedbackInput::Ignore => {}
+            }
+            return Ok(());
+        }
+
         self.message = None;
+        self.message_scroll = 0;
 
         match self.input_mode {
             InputMode::Insert => match code {
@@ -2313,6 +2475,21 @@ impl App {
     }
 
     pub fn handle_mouse(&mut self, event: MouseEvent) -> Result<()> {
+        if self.message.as_ref().is_some_and(|(_, is_error)| *is_error) {
+            match feedback_mouse_action(event.kind) {
+                FeedbackInput::Scroll(FeedbackScroll::Down) => {
+                    self.message_scroll =
+                        feedback_scroll(self.message_scroll, FeedbackScroll::Down, usize::MAX);
+                }
+                FeedbackInput::Scroll(FeedbackScroll::Up) => {
+                    self.message_scroll =
+                        feedback_scroll(self.message_scroll, FeedbackScroll::Up, usize::MAX);
+                }
+                FeedbackInput::Dismiss | FeedbackInput::Quit | FeedbackInput::Ignore => {}
+            }
+            return Ok(());
+        }
+
         match event.kind {
             MouseEventKind::ScrollDown => self.select_next(),
             MouseEventKind::ScrollUp => self.select_prev(),

@@ -26,11 +26,6 @@ fn run() -> Result<()> {
     let mut needs_redraw = true;
 
     while app.running {
-        if needs_redraw {
-            terminal.draw(|f| ui::ui(f, &mut app))?;
-            needs_redraw = false;
-        }
-
         if app.processing.is_active() {
             if last_spinner_tick.elapsed() >= Duration::from_millis(80) {
                 app.tick_spinner();
@@ -41,6 +36,11 @@ fn run() -> Result<()> {
             if !app.processing.is_active() {
                 needs_redraw = true;
             }
+        }
+
+        if needs_redraw {
+            terminal.draw(|f| ui::ui(f, &mut app))?;
+            needs_redraw = false;
         }
 
         let poll_timeout = if app.processing.is_active() {
