@@ -34,3 +34,7 @@ path = "test/bulk_operations.rs"
 [[test]]
 name = "push_feedback"
 path = "test/push_feedback.rs"
+
+[[test]]
+name = "startup"
+path = "test/startup.rs"

@@ -26,6 +26,12 @@ fn run() -> Result<()> {
     let mut needs_redraw = true;
 
     while app.running {
+        if app.check_ahead_behind() {
+            needs_redraw = true;
+        }
+        if app.check_remote_tag_fetch() {
+            needs_redraw = true;
+        }
         if app.processing.is_active() {
             if last_spinner_tick.elapsed() >= Duration::from_millis(80) {
                 app.tick_spinner();

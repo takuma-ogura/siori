@@ -3,10 +3,12 @@ use crossterm::event::{KeyCode, KeyModifiers, MouseButton, MouseEvent, MouseEven
 use git2::{DiffOptions, Repository, Status, StatusOptions};
 use ratatui::widgets::ListState;
 use std::collections::{HashMap, HashSet};
+use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::process::Stdio;
 use std::sync::mpsc;
 use std::thread::{self, JoinHandle};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crate::config::RepoConfig;
 use crate::version::{self, VersionFile};
@@ -135,6 +137,110 @@ pub fn update_tag_push_state(
             tag.pushed = true;
             remote_tags_cache.insert(tag.name.clone());
         }
+    }
+}
+
+struct RemoteTagsResult {
+    repo_path: PathBuf,
+    tags: HashSet<String>,
+    success: bool,
+}
+
+struct AheadBehindResult {
+    repo_path: PathBuf,
+    local: git2::Oid,
+    remote: git2::Oid,
+    ahead_behind: Option<(usize, usize)>,
+}
+
+fn fetch_remote_tags(repo_path: PathBuf, cancel_rx: mpsc::Receiver<()>) -> RemoteTagsResult {
+    let mut child = match std::process::Command::new("git")
+        .current_dir(&repo_path)
+        .args(["ls-remote", "--tags", "origin"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+    {
+        Ok(child) => child,
+        Err(_) => {
+            return RemoteTagsResult {
+                repo_path,
+                tags: HashSet::new(),
+                success: false,
+            };
+        }
+    };
+    let Some(mut stdout) = child.stdout.take() else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return RemoteTagsResult {
+            repo_path,
+            tags: HashSet::new(),
+            success: false,
+        };
+    };
+    let reader = thread::spawn(move || {
+        let mut output = Vec::new();
+        let success = stdout.read_to_end(&mut output).is_ok();
+        (success, output)
+    });
+
+    let status = loop {
+        match cancel_rx.try_recv() {
+            Ok(()) | Err(mpsc::TryRecvError::Disconnected) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                drop(reader);
+                return RemoteTagsResult {
+                    repo_path,
+                    tags: HashSet::new(),
+                    success: false,
+                };
+            }
+            Err(mpsc::TryRecvError::Empty) => {}
+        }
+
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => thread::sleep(Duration::from_millis(20)),
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                drop(reader);
+                return RemoteTagsResult {
+                    repo_path,
+                    tags: HashSet::new(),
+                    success: false,
+                };
+            }
+        }
+    };
+
+    let (read_success, stdout): (bool, Vec<u8>) = reader.join().unwrap_or_default();
+    if !status.success() || !read_success {
+        return RemoteTagsResult {
+            repo_path,
+            tags: HashSet::new(),
+            success: false,
+        };
+    }
+
+    let mut tags = HashSet::new();
+    let stdout = String::from_utf8_lossy(&stdout);
+    for line in stdout.lines() {
+        if let Some(tag_ref) = line.split('\t').nth(1) {
+            let tag_name = tag_ref
+                .strip_prefix("refs/tags/")
+                .unwrap_or(tag_ref)
+                .trim_end_matches("^{}");
+            tags.insert(tag_name.to_string());
+        }
+    }
+    RemoteTagsResult {
+        repo_path,
+        tags,
+        success: true,
     }
 }
 
@@ -388,6 +494,13 @@ pub struct App {
     // Remote tags cache (to avoid frequent ls-remote calls)
     remote_tags_cache: HashSet<String>,
     remote_tags_last_fetch: Option<Instant>,
+    remote_tags_rx: Option<mpsc::Receiver<RemoteTagsResult>>,
+    remote_tags_handle: Option<JoinHandle<()>>,
+    remote_tags_cancel: Option<mpsc::Sender<()>>,
+    remote_tags_fetch_failed: bool,
+    ahead_behind_pair: Option<(git2::Oid, git2::Oid)>,
+    ahead_behind_rx: Option<mpsc::Receiver<AheadBehindResult>>,
+    ahead_behind_handle: Option<JoinHandle<()>>,
     // Worktree state
     pub available_worktrees: Vec<WorktreeInfo>,
     pub worktree_type_new: bool,
@@ -462,6 +575,13 @@ impl App {
             pending_diff_command: None,
             remote_tags_cache: HashSet::new(),
             remote_tags_last_fetch: None,
+            remote_tags_rx: None,
+            remote_tags_handle: None,
+            remote_tags_cancel: None,
+            remote_tags_fetch_failed: false,
+            ahead_behind_pair: None,
+            ahead_behind_rx: None,
+            ahead_behind_handle: None,
             available_worktrees: Vec::new(),
             worktree_type_new: true,
             worktree_branch_input: String::new(),
@@ -476,22 +596,24 @@ impl App {
             branch_list: Vec::new(),
             branch_select_state: ListState::default(),
         };
-        app.refresh()?;
+        app.refresh_status_and_branch(true)?;
         Ok(app)
     }
 
     pub fn refresh(&mut self) -> Result<()> {
-        self.refresh_status()?;
-        self.refresh_branch_info()?;
-        self.refresh_log()?;
+        self.refresh_status_and_branch(true)?;
+        if self.tab == Tab::Log {
+            self.refresh_log()?;
+        }
         Ok(())
     }
 
-    /// Lightweight refresh for auto-refresh (no network calls, no diff stats)
+    /// Lightweight refresh for auto-refresh (no network calls, no diff stats or log walk)
     pub fn refresh_status_only(&mut self) -> Result<()> {
-        self.refresh_status_internal(false)?;
-        self.refresh_branch_info()?;
-        self.refresh_log_local()?;
+        self.refresh_status_and_branch(false)?;
+        if self.tab == Tab::Log {
+            self.refresh_log_local()?;
+        }
         Ok(())
     }
 
@@ -553,10 +675,16 @@ impl App {
         self.refresh_status_internal(true)
     }
 
+    fn refresh_status_and_branch(&mut self, compute_diff_stats: bool) -> Result<()> {
+        self.refresh_status_internal(compute_diff_stats)?;
+        self.refresh_branch_info()
+    }
+
     fn refresh_local(&mut self) -> Result<()> {
-        self.refresh_status()?;
-        self.refresh_branch_info()?;
-        self.refresh_log_local()?;
+        self.refresh_status_and_branch(true)?;
+        if self.tab == Tab::Log {
+            self.refresh_log_local()?;
+        }
         Ok(())
     }
 
@@ -621,7 +749,7 @@ impl App {
                 } else {
                     FileStatus::Modified
                 };
-                let diff_stats = if compute_diff_stats {
+                let diff_stats = if compute_diff_stats && !status.contains(Status::WT_NEW) {
                     self.get_diff_stats(&path, false)
                 } else {
                     None
@@ -687,44 +815,72 @@ impl App {
     }
 
     fn refresh_branch_info(&mut self) -> Result<()> {
-        if let Ok(head) = self.repo.head() {
-            self.branch_name = head.shorthand().unwrap_or("HEAD").to_string();
-            if let (Ok(local), Ok(remote)) = (
-                head.peel_to_commit().map(|c| c.id()),
-                self.repo
-                    .find_branch(
-                        &format!("origin/{}", self.branch_name),
-                        git2::BranchType::Remote,
-                    )
-                    .and_then(|b| b.get().peel_to_commit().map(|c| c.id())),
-            ) && let Ok((ahead, behind)) = self.repo.graph_ahead_behind(local, remote)
-            {
-                self.ahead_behind = Some((ahead, behind));
-            }
-        } else {
+        let Ok(head) = self.repo.head() else {
             self.branch_name = "(no commits)".to_string();
+            self.ahead_behind = None;
+            self.ahead_behind_pair = None;
+            return Ok(());
+        };
+        self.branch_name = head.shorthand().unwrap_or("HEAD").to_string();
+        let Ok(local) = head.peel_to_commit().map(|commit| commit.id()) else {
+            self.ahead_behind = None;
+            self.ahead_behind_pair = None;
+            return Ok(());
+        };
+        let Ok(remote) = self
+            .repo
+            .find_branch(
+                &format!("origin/{}", self.branch_name),
+                git2::BranchType::Remote,
+            )
+            .and_then(|branch| branch.get().peel_to_commit().map(|commit| commit.id()))
+        else {
+            self.ahead_behind = None;
+            self.ahead_behind_pair = None;
+            return Ok(());
+        };
+        let pair = (local, remote);
+        if self.ahead_behind_pair == Some(pair) {
+            return Ok(());
         }
+
+        self.ahead_behind = None;
+        self.ahead_behind_pair = Some(pair);
+        if local == remote {
+            self.ahead_behind = Some((0, 0));
+            self.ahead_behind_rx = None;
+            self.ahead_behind_handle = None;
+            return Ok(());
+        }
+
+        let repo_path = self.repo_path.clone();
+        let (tx, rx) = mpsc::channel();
+        self.ahead_behind_rx = Some(rx);
+        self.ahead_behind_handle = Some(thread::spawn(move || {
+            let ahead_behind = Repository::open(&repo_path)
+                .ok()
+                .and_then(|repo| repo.graph_ahead_behind(local, remote).ok());
+            let _ = tx.send(AheadBehindResult {
+                repo_path,
+                local,
+                remote,
+                ahead_behind,
+            });
+        }));
         Ok(())
     }
 
     fn refresh_log(&mut self) -> Result<()> {
-        self.refresh_log_internal(true)
+        self.refresh_log_internal()?;
+        self.start_remote_tag_fetch();
+        Ok(())
     }
 
-    /// Lightweight log refresh without network calls (for auto-refresh)
     fn refresh_log_local(&mut self) -> Result<()> {
-        self.refresh_log_internal(false)
+        self.refresh_log_internal()
     }
 
-    fn refresh_log_internal(&mut self, check_remote_tags: bool) -> Result<()> {
-        // Save previous tag pushed status before clearing
-        let previous_tag_status: HashMap<String, bool> = self
-            .commits
-            .iter()
-            .flat_map(|c| c.tags.iter())
-            .map(|t| (t.name.clone(), t.pushed))
-            .collect();
-
+    fn refresh_log_internal(&mut self) -> Result<()> {
         self.commits.clear();
         let Ok(mut revwalk) = self.repo.revwalk() else {
             return Ok(());
@@ -732,16 +888,12 @@ impl App {
         if revwalk.push_head().is_err() {
             return Ok(());
         }
-        let _ = revwalk.set_sorting(git2::Sort::TIME);
         let head_id = self.repo.head().ok().and_then(|h| h.target());
 
         // Collect remote branch refs
         let mut remote_refs: HashMap<git2::Oid, Vec<String>> = HashMap::new();
         // Collect local tags
         let mut local_tags: HashMap<git2::Oid, Vec<String>> = HashMap::new();
-        // Collect remote tags (to determine pushed status)
-        let mut remote_tags: HashSet<String> = HashSet::new();
-
         if let Ok(refs) = self.repo.references() {
             for reference in refs.flatten() {
                 let Some(name) = reference.name() else {
@@ -767,36 +919,6 @@ impl App {
             }
         }
 
-        // Check which tags exist on remote (use cache to avoid frequent network calls)
-        if check_remote_tags {
-            let should_fetch = self
-                .remote_tags_last_fetch
-                .map(|t| t.elapsed().as_secs() > 30)
-                .unwrap_or(true);
-
-            if should_fetch {
-                if let Ok(output) = std::process::Command::new("git")
-                    .current_dir(&self.repo_path)
-                    .args(["ls-remote", "--tags", "origin"])
-                    .output()
-                {
-                    self.remote_tags_cache.clear();
-                    let stdout = String::from_utf8_lossy(&output.stdout);
-                    for line in stdout.lines() {
-                        if let Some(tag_ref) = line.split('\t').nth(1) {
-                            let tag_name = tag_ref
-                                .strip_prefix("refs/tags/")
-                                .unwrap_or(tag_ref)
-                                .trim_end_matches("^{}");
-                            self.remote_tags_cache.insert(tag_name.to_string());
-                        }
-                    }
-                    self.remote_tags_last_fetch = Some(Instant::now());
-                }
-            }
-            remote_tags = self.remote_tags_cache.clone();
-        }
-
         for (i, oid) in revwalk.enumerate() {
             if i >= 100 {
                 break;
@@ -812,12 +934,7 @@ impl App {
                         .iter()
                         .map(|name| TagInfo {
                             name: name.clone(),
-                            pushed: if check_remote_tags {
-                                remote_tags.contains(name)
-                            } else {
-                                // Keep previous pushed status if not checking remote
-                                previous_tag_status.get(name).copied().unwrap_or(false)
-                            },
+                            pushed: self.remote_tags_cache.contains(name),
                         })
                         .collect()
                 })
@@ -838,6 +955,95 @@ impl App {
             self.commits_state.select(Some(0));
         }
         Ok(())
+    }
+
+    fn start_remote_tag_fetch(&mut self) {
+        if !self.commits.iter().any(|commit| !commit.tags.is_empty()) {
+            self.remote_tags_fetch_failed = false;
+            return;
+        }
+        if self.repo.find_remote("origin").is_err() {
+            self.remote_tags_fetch_failed = false;
+            return;
+        }
+        if self.remote_tags_rx.is_some()
+            || self
+                .remote_tags_last_fetch
+                .is_some_and(|time| time.elapsed() <= Duration::from_secs(30))
+        {
+            return;
+        }
+
+        let repo_path = self.repo_path.clone();
+        let (tx, rx) = mpsc::channel();
+        let (cancel_tx, cancel_rx) = mpsc::channel();
+        self.remote_tags_rx = Some(rx);
+        self.remote_tags_cancel = Some(cancel_tx);
+        self.remote_tags_fetch_failed = false;
+        self.remote_tags_handle = Some(thread::spawn(move || {
+            let result = fetch_remote_tags(repo_path, cancel_rx);
+            let _ = tx.send(RemoteTagsResult {
+                repo_path: result.repo_path,
+                tags: result.tags,
+                success: result.success,
+            });
+        }));
+    }
+
+    pub fn check_remote_tag_fetch(&mut self) -> bool {
+        let result = self
+            .remote_tags_rx
+            .as_ref()
+            .and_then(|rx| rx.try_recv().ok());
+        let Some(result) = result else {
+            return false;
+        };
+
+        self.remote_tags_rx = None;
+        self.remote_tags_cancel = None;
+        if let Some(handle) = self.remote_tags_handle.take() {
+            let _ = handle.join();
+        }
+        if result.repo_path != self.repo_path {
+            return false;
+        }
+
+        if !result.success {
+            self.remote_tags_fetch_failed = true;
+            return false;
+        }
+
+        self.remote_tags_cache = result.tags;
+        self.remote_tags_last_fetch = Some(Instant::now());
+        self.remote_tags_fetch_failed = false;
+        for commit in &mut self.commits {
+            for tag in &mut commit.tags {
+                tag.pushed = self.remote_tags_cache.contains(&tag.name);
+            }
+        }
+        true
+    }
+
+    pub fn check_ahead_behind(&mut self) -> bool {
+        let result = self
+            .ahead_behind_rx
+            .as_ref()
+            .and_then(|rx| rx.try_recv().ok());
+        let Some(result) = result else {
+            return false;
+        };
+
+        self.ahead_behind_rx = None;
+        if let Some(handle) = self.ahead_behind_handle.take() {
+            let _ = handle.join();
+        }
+        if result.repo_path != self.repo_path
+            || self.ahead_behind_pair != Some((result.local, result.remote))
+        {
+            return false;
+        }
+        self.ahead_behind = result.ahead_behind;
+        true
     }
 
     fn stage_selected(&mut self) -> Result<()> {
@@ -1187,10 +1393,26 @@ impl App {
         // Clear remote tags cache for new repo
         self.remote_tags_cache.clear();
         self.remote_tags_last_fetch = None;
+        self.remote_tags_fetch_failed = false;
+        self.cancel_remote_tag_fetch();
+        self.ahead_behind = None;
+        self.ahead_behind_pair = None;
+        self.ahead_behind_rx = None;
+        self.ahead_behind_handle = None;
         let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("repo");
         self.message = Some((format!("Switched to: {}", name), false));
         self.refresh()?;
         Ok(())
+    }
+
+    fn cancel_remote_tag_fetch(&mut self) {
+        if let Some(cancel) = self.remote_tags_cancel.take() {
+            let _ = cancel.send(());
+        }
+        self.remote_tags_rx = None;
+        if let Some(handle) = self.remote_tags_handle.take() {
+            let _ = handle.join();
+        }
     }
 
     fn refresh_repo_and_worktree_list(&mut self) {
@@ -1323,7 +1545,26 @@ impl App {
     // ========================================================================
     // Tag operations
     // ========================================================================
+    fn block_tag_operation_while_fetching(&mut self) -> bool {
+        if self.remote_tags_rx.is_some() {
+            self.message = Some(("Checking remote tags...".to_string(), true));
+            true
+        } else if self.remote_tags_fetch_failed && self.repo.find_remote("origin").is_ok() {
+            self.message = Some((
+                "Remote tag status unavailable. Press Esc, then R to retry before changing tags."
+                    .to_string(),
+                true,
+            ));
+            true
+        } else {
+            false
+        }
+    }
+
     fn open_tag_input(&mut self) {
+        if self.block_tag_operation_while_fetching() {
+            return;
+        }
         let Some(idx) = self.commits_state.selected() else {
             return;
         };
@@ -1342,6 +1583,10 @@ impl App {
     }
 
     fn create_or_update_tag(&mut self) -> Result<()> {
+        if self.block_tag_operation_while_fetching() {
+            self.input_mode = InputMode::Normal;
+            return Ok(());
+        }
         let version_input = self
             .tag_input
             .trim()
@@ -1610,6 +1855,9 @@ impl App {
     // === Delete Tag ===
 
     fn open_delete_tag_confirm(&mut self) {
+        if self.block_tag_operation_while_fetching() {
+            return;
+        }
         let Some(idx) = self.commits_state.selected() else {
             return;
         };
@@ -1639,6 +1887,10 @@ impl App {
     }
 
     fn delete_tag(&mut self, include_remote: bool) -> Result<()> {
+        if self.block_tag_operation_while_fetching() {
+            self.input_mode = InputMode::Normal;
+            return Ok(());
+        }
         let Some((tag_name, _)) = self.pending_delete_tag.take() else {
             return Ok(());
         };
@@ -1662,6 +1914,9 @@ impl App {
     }
 
     fn push_tags(&mut self) -> Result<()> {
+        if self.block_tag_operation_while_fetching() {
+            return Ok(());
+        }
         let repo_path = self.repo_path.clone();
         self.start_processing(Processing::PushingTags, move || {
             run_git(
@@ -2370,7 +2625,7 @@ impl App {
             },
             InputMode::Normal => match code {
                 KeyCode::Char('q') => self.running = false,
-                KeyCode::Tab => self.toggle_tab(),
+                KeyCode::Tab => self.toggle_tab()?,
                 KeyCode::Char('j') | KeyCode::Down => self.select_next(),
                 KeyCode::Char('k') | KeyCode::Up => self.select_prev(),
                 KeyCode::Enter => self.open_diff_confirm()?,
@@ -2501,11 +2756,16 @@ impl App {
         Ok(())
     }
 
-    fn toggle_tab(&mut self) {
-        self.tab = match self.tab {
-            Tab::Files => Tab::Log,
-            Tab::Log => Tab::Files,
-        };
+    fn toggle_tab(&mut self) -> Result<()> {
+        match self.tab {
+            Tab::Files => {
+                self.refresh_branch_info()?;
+                self.refresh_log()?;
+                self.tab = Tab::Log;
+            }
+            Tab::Log => self.tab = Tab::Files,
+        }
+        Ok(())
     }
 
     fn handle_click(&mut self, _x: u16, y: u16) -> Result<()> {
@@ -2517,7 +2777,7 @@ impl App {
 
         // Tabs click
         if (1..=3).contains(&y) {
-            self.toggle_tab();
+            self.toggle_tab()?;
             return Ok(());
         }
 
@@ -2821,6 +3081,14 @@ pub fn detect_repos(base: &std::path::Path) -> Vec<PathBuf> {
 
     repos.sort();
     repos
+}
+
+impl Drop for App {
+    fn drop(&mut self) {
+        self.cancel_remote_tag_fetch();
+        self.ahead_behind_rx = None;
+        self.ahead_behind_handle = None;
+    }
 }
 
 // ============================================================================
